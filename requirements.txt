@@ -1,2 +1,9 @@
-playwright
+playwright 
+asyncio
 requests
+httpx
+fake-useragent
+telethon
+asyncio
+faker
+telebot 
