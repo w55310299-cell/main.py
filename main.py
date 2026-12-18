@@ -42,7 +42,6 @@ except ImportError:
 fake = Faker()
 
 def esc(v):
-    """Escape any value for safe HTML insertion inside premium_emoji() texts."""
     return _html.escape(str(v), quote=False)
 
 # ═══════════════════ Telethon API ═══════════════════
@@ -94,7 +93,6 @@ BIN_CACHE = {}
 SQUARE_PW_LOCK = asyncio.Lock()
 SQUARE_URL_FILE = "square_url.txt"
 
-# ---- Proxies للـ Square ----
 SQUARE_PROXIES = [
     "175.29.135.7:5433:5K05CT880J2D:VE1MSDRGFDZB",
     "175.29.133.8:5433:799JRELTBPAE:F7BQ7D3EQSQA",
@@ -108,7 +106,7 @@ _sq_dead_proxies = set()
 bot = AsyncTeleBot(TOKEN, parse_mode="HTML")
 
 def kb(rows):
-    return json.dumps({"inline_keyboard": rows})
+    return {"inline_keyboard": rows}
 
 # ==================== Telethon ====================
 tg_client = None
@@ -260,11 +258,18 @@ PREMIUM_EMOJI_IDS = {
 
 def premium_emoji(text):
     if not text: return text
-    result = text
-    for emoji in sorted(PREMIUM_EMOJI_IDS.keys(), key=len, reverse=True):
-        if emoji in result:
-            result = result.replace(emoji, f'<tg-emoji emoji-id="{PREMIUM_EMOJI_IDS[emoji]}">{emoji}</tg-emoji>')
-    return result
+    parts = re.split(r'(<code>.*?</code>)', text, flags=re.DOTALL)
+    result_parts = []
+    for part in parts:
+        if part.startswith('<code>'):
+            result_parts.append(part)
+        else:
+            r = part
+            for emoji in sorted(PREMIUM_EMOJI_IDS.keys(), key=len, reverse=True):
+                if emoji in r:
+                    r = r.replace(emoji, f'<tg-emoji emoji-id="{PREMIUM_EMOJI_IDS[emoji]}">{emoji}</tg-emoji>')
+            result_parts.append(r)
+    return ''.join(result_parts)
 
 def get_user_status(user_id):
     if user_id in ADMINS: return "Admin 👑"
@@ -736,7 +741,7 @@ class GiveWPSquareChecker:
                 await give_frame.wait_for_timeout(3000)
 
                 card_frame = None
-                for _ in range(50):  # ← 50 (مش 40، مش 25)
+                for _ in range(50):
                     for f in give_frame.child_frames:
                         if "single-card-" in (f.name or "") or "single-card-element" in (f.url or ""):
                             card_frame = f; break
@@ -1651,8 +1656,12 @@ async def auth_panel_cb(call):
         [{"text": "Braintree 3DS", "callback_data": "braintree_info", "style": "success", "icon_custom_emoji_id": PREMIUM_EMOJI_IDS["BOT"]}],
         [{"text": "Back", "callback_data": "back_start", "style": "danger"}],
     ]
-    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(rows))
-    except Exception: pass
+    try:
+        await bot.edit_message_caption(caption=text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb(rows))
+    except Exception:
+        try:
+            await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(rows))
+        except Exception: pass
 
 @bot.callback_query_handler(func=lambda call: call.data == "braintree_info")
 async def braintree_info_cb(call):
@@ -1660,8 +1669,12 @@ async def braintree_info_cb(call):
     except Exception: pass
     text = premium_emoji("💳 <b>Braintree 3DS</b>\n\nType:\n<code>/vbv [card]</code>\n\nExample:\n<code>/vbv 4111111111111111|12|25|123</code>")
     rows = [[{"text": "Back", "callback_data": "auth_panel", "style": "danger"}]]
-    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(rows))
-    except Exception: pass
+    try:
+        await bot.edit_message_caption(caption=text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb(rows))
+    except Exception:
+        try:
+            await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(rows))
+        except Exception: pass
 
 @bot.callback_query_handler(func=lambda call: call.data == "tools_panel")
 async def tools_panel_cb(call):
@@ -1679,8 +1692,12 @@ async def tools_panel_cb(call):
         "🔑 <code>/code [key]</code> — Activate VIP code"
     )
     back = [[{"text": "Back", "callback_data": "back_start", "style": "danger"}]]
-    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(back))
-    except Exception: pass
+    try:
+        await bot.edit_message_caption(caption=text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb(back))
+    except Exception:
+        try:
+            await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(back))
+        except Exception: pass
 
 @bot.callback_query_handler(func=lambda call: call.data == "my_account")
 async def my_account_cb(call):
@@ -1690,8 +1707,12 @@ async def my_account_cb(call):
     us = get_user_status(call.from_user.id)
     text = premium_emoji(f"👤 MY ACCOUNT:\n🆔 ID: <code>{esc(call.from_user.id)}</code>\n👤 Username: @{esc(un)}\n💎 Status: {esc(us)}")
     back = [[{"text": "Back", "callback_data": "back_start", "style": "danger"}]]
-    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(back))
-    except Exception: pass
+    try:
+        await bot.edit_message_caption(caption=text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb(back))
+    except Exception:
+        try:
+            await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(back))
+        except Exception: pass
 
 @bot.callback_query_handler(func=lambda call: call.data == "back_start")
 async def back_start_cb(call):
@@ -1714,8 +1735,12 @@ async def vip_cmds_cb(call):
         "🚧 للاشتراك تواصل مع الأدمن."
     )
     back = [[{"text": "Back", "callback_data": "back_start", "style": "danger"}]]
-    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(back))
-    except Exception: pass
+    try:
+        await bot.edit_message_caption(caption=text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb(back))
+    except Exception:
+        try:
+            await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(back))
+        except Exception: pass
 
 @bot.callback_query_handler(func=lambda call: call.data == "check_panel")
 async def check_panel_cb(call):
@@ -1726,15 +1751,25 @@ async def check_panel_cb(call):
         [{"text": "Square 1$", "callback_data": "check_square", "style": "success", "icon_custom_emoji_id": PREMIUM_EMOJI_IDS["BOT"]}],
         [{"text": "Back", "callback_data": "back_start", "style": "danger"}],
     ]
-    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(rows))
-    except Exception: pass
+    try:
+        await bot.edit_message_caption(caption=text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb(rows))
+    except Exception:
+        try:
+            await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(rows))
+        except Exception: pass
 
 @bot.callback_query_handler(func=lambda call: call.data == "check_square")
 async def check_square_cb(call):
     try: await bot.answer_callback_query(call.id)
     except Exception: pass
-    try: await bot.edit_message_text(premium_emoji("🧪 To check a card, type:\n<code>/sq [card]</code>\n\nExample:\n<code>/sq 5405344138117744|05|2027|775</code>"), call.message.chat.id, call.message.message_id)
-    except Exception: pass
+    text = premium_emoji("🧪 To check a card, type:\n<code>/sq [card]</code>\n\nExample:\n<code>/sq 5405344138117744|05|2027|775</code>")
+    rows = [[{"text": "Back", "callback_data": "check_panel", "style": "danger"}]]
+    try:
+        await bot.edit_message_caption(caption=text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb(rows))
+    except Exception:
+        try:
+            await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(rows))
+        except Exception: pass
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("stop_mass_"))
 async def stop_mass_callback(call):
