@@ -7,3 +7,4 @@ telethon
 asyncio
 faker
 telebot 
+python-telegram-bot
